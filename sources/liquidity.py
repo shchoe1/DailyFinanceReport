@@ -1,50 +1,52 @@
-"""증시 자금 동향 — 고객예탁금(투자자예탁금) + 신용잔고. 네이버 금융 증시자금동향.
+"""증시 자금 동향 — 고객예탁금(투자자예탁금) + 신용잔고.
+
 고객예탁금은 개인의 '매수 대기 자금'으로, 증가 시 개인 매수 여력 확대 신호.
 공표가 T+2 지연되므로 '직전 발표치'를 직전일 기준으로 사용한다. 단위: 억원.
+
+수집 경로: 신 네이버 증권 JSON API(stock.naver.com/api/domestic/market/trendDeposit).
+과거에 쓰던 finance.naver.com/sise/sise_deposit.naver 는 SPA로 개편되어 HTML 표가 사라졌다.
 """
 from __future__ import annotations
-import re
 import pandas as pd
-from config import naver_session, DATA_DIR
+from config import stock_api_get, DATA_DIR
+
+PAGE_SIZE = 40          # 최근 약 2개월분
 
 
-def _to_int(s: str) -> int:
-    s = s.replace(",", "").strip()
-    return int(s) if re.fullmatch(r"-?\d+", s) else 0
+def _to_int(v) -> int:
+    """'1,028,462' / '58598' / None → int."""
+    if v is None:
+        return 0
+    t = str(v).replace(",", "").strip()
+    if not t or t in {"-", "+"}:
+        return 0
+    try:
+        return int(float(t))
+    except ValueError:
+        return 0
+
+
+def _date(bizdate: str) -> str | None:
+    """'20260909' → '2026-09-09'."""
+    t = str(bizdate or "").strip()
+    return f"{t[:4]}-{t[4:6]}-{t[6:8]}" if len(t) == 8 and t.isdigit() else None
 
 
 def fetch_deposit() -> pd.DataFrame:
     """columns: date, 고객예탁금(억), 신용잔고(억). 날짜 오름차순."""
-    s = naver_session()
-    r = s.get("https://finance.naver.com/sise/sise_deposit.naver", timeout=15)
-    r.encoding = "euc-kr"
-    html = r.text
-
-    tables = re.findall(r"<table[^>]*>(.*?)</table>", html, re.S)
     rows = []
-    for tb in tables:
-        if "예탁금" not in re.sub(r"<[^>]+>", " ", tb):
+    for x in stock_api_get("/domestic/market/trendDeposit",
+                           {"startIdx": 0, "pageSize": PAGE_SIZE}) or []:
+        d = _date(x.get("bizdate"))
+        dep = _to_int(x.get("customerDeposit"))
+        if not d or dep <= 0:
             continue
-        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", tb, re.S):
-            cells = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", c)).strip()
-                     for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
-            cells = [c for c in cells if c != ""]
-            if not cells:
-                continue
-            m = re.match(r"(\d{2})\.(\d{2})\.(\d{2})", cells[0])
-            if not m:
-                continue
-            date = f"20{m.group(1)}-{m.group(2)}-{m.group(3)}"
-            nums = [_to_int(c) for c in cells[1:]]
-            if len(nums) < 3:
-                continue
-            # 열 구성: 고객예탁금(금액,증감), 신용잔고(금액,증감), ...
-            rows.append({"date": date, "고객예탁금": nums[0], "신용잔고": nums[2]})
-        if rows:
-            break
-
-    df = pd.DataFrame(rows).drop_duplicates(subset="date").sort_values("date").reset_index(drop=True)
-    return df
+        rows.append({"date": d, "고객예탁금": dep,
+                     "신용잔고": _to_int(x.get("creditLoan"))})
+    if not rows:
+        return pd.DataFrame(columns=["date", "고객예탁금", "신용잔고"])
+    return (pd.DataFrame(rows).drop_duplicates(subset="date")
+            .sort_values("date").reset_index(drop=True))
 
 
 def load_and_update_deposit() -> pd.DataFrame:

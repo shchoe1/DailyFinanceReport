@@ -1,60 +1,32 @@
-"""KOSPI 개별 종목 등락 — 네이버 시가총액 상위 페이지.
-시총 상위 유니버스(대형주)를 주가 등락률로 정렬해 상위/중위 종목을 제공.
+"""KOSPI 개별 종목 등락 — 시가총액 상위 유니버스를 등락률로 정렬해 상위/중위 제공.
+
+수집 경로: 네이버 모바일 증권 JSON API(sources.universe.fetch_market_list).
+과거에 쓰던 finance.naver.com/sise/sise_market_sum.naver 는 SPA 개편으로 HTML 표가 사라졌다.
 삼성전자(005930)·SK하이닉스(000660)는 항상 포함.
 """
 from __future__ import annotations
-import re
 import datetime as dt
-from config import naver_session
+from sources.universe import fetch_market_list
 
 WATCH = {"005930": "삼성전자", "000660": "SK하이닉스"}
-ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S)
-LINK_RE = re.compile(r'/item/main\.naver\?code=(\d+)"[^>]*class="tltle">([^<]+)</a>')
-CHG_RE = re.compile(r'class="tah p11 (red|nv)\d\d"[^>]*>\s*([-+]?[\d.]+)\s*%')
-NUM_RE = re.compile(r'<td class="number">([\d,]+)</td>')
 
 
-def _parse_page(html: str) -> list[dict]:
-    out = []
-    for tr in ROW_RE.findall(html):
-        lm = LINK_RE.search(tr)
-        if not lm:
-            continue
-        code, name = lm.group(1), lm.group(2).strip()
-        cm = CHG_RE.search(tr)
-        if not cm:
-            continue
-        chg = float(cm.group(2).lstrip("+")) * (-1 if cm.group(1) == "nv" else 1)
-        nums = NUM_RE.findall(tr)
-        price = int(nums[0].replace(",", "")) if nums else 0
-        mcap = int(nums[2].replace(",", "")) if len(nums) > 2 else 0   # 억원
-        out.append({"code": code, "name": name, "chg": chg,
-                    "price": price, "mcap": mcap})
-    return out
+def fetch_kospi_universe(top_n: int = 100) -> list[dict]:
+    """KOSPI 시총 상위 유니버스 (기본 100종목).
 
-
-def fetch_kospi_universe(pages: int = 2) -> list[dict]:
-    """KOSPI 시총 상위 유니버스 (기본 2페이지 = 상위 100종목)."""
-    s = naver_session()
-    rows: list[dict] = []
-    for p in range(1, pages + 1):
-        r = s.get(f"https://finance.naver.com/sise/sise_market_sum.naver?sosok=0&page={p}",
-                  timeout=15)
-        r.encoding = "euc-kr"
-        rows.extend(_parse_page(r.text))
-    # 중복 제거(코드 기준)
-    seen, uniq = set(), []
-    for x in rows:
-        if x["code"] in seen:
-            continue
-        seen.add(x["code"])
-        uniq.append(x)
-    return uniq
+    반환 키는 기존 리포트 계약을 유지한다: code·name·chg·price(원)·mcap(억).
+    """
+    # ETF·우선주 등이 걸러지는 만큼 여유 있게 받아서 top_n으로 맞춘다
+    rows = fetch_market_list("KOSPI", top_n + 40)
+    return [{"code": x["code"], "name": x["name"], "chg": x["chg"],
+             "price": int(x["close"]), "mcap": int(x["mcap"])}
+            for x in rows][:top_n]
 
 
 def attach_prev_trend(stocks: list[dict]) -> None:
-    """표시 종목들에 전전날 등락률(chg_prev)을 부착 — pykrx OHLCV(네이버 기반) 사용.
-    직전일 등락(chg)은 네이버 시총 페이지값을 그대로 쓰고, 하루 전(전전날) 등락만 계산.
+    """표시 종목들에 전전날 등락률(chg_prev)을 부착 — pykrx OHLCV 사용.
+    직전일 등락(chg)은 시총 API 값을 그대로 쓰고, 하루 전(전전날) 등락만 계산.
+    표시되는 25종목 내외만 조회하므로 네이버 연속호출 제한에 걸리지 않는다.
     """
     from pykrx import stock as _stock
     today = dt.date.today()
@@ -75,9 +47,9 @@ def attach_prev_trend(stocks: list[dict]) -> None:
         s["chg_prev"] = cache[code]
 
 
-def kospi_movers(pages: int = 2) -> dict:
+def kospi_movers(top_n: int = 100) -> dict:
     """등락률 정렬 → 상위 10 / 중위 10 + 관심종목(삼성전자·SK하이닉스)."""
-    uni = fetch_kospi_universe(pages)
+    uni = fetch_kospi_universe(top_n)
     if not uni:
         return {"universe": 0, "top": [], "mid": [], "watch": []}
     ranked = sorted(uni, key=lambda x: x["chg"], reverse=True)
@@ -86,11 +58,10 @@ def kospi_movers(pages: int = 2) -> dict:
     mid_start = max(0, n // 2 - 5)
     mid = ranked[mid_start:mid_start + 10]
     watch = []
-    for code, nm in WATCH.items():
+    for code in WATCH:
         hit = next((x for x in ranked if x["code"] == code), None)
         if hit:
-            rank = ranked.index(hit) + 1
-            watch.append({**hit, "rank": rank})
+            watch.append({**hit, "rank": ranked.index(hit) + 1})
     # 표시되는 종목에만 전전날 추이 부착(개별 dict 객체 기준)
     try:
         attach_prev_trend(top + mid + watch)
