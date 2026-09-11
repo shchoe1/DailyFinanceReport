@@ -332,6 +332,8 @@ def _dt_head(k: int, target: float) -> str:
         (f"+{target:.0f}% 도달확률", "num", "desc"),
         ("패턴<br>표본", "num", "desc"),
         ("20일<br>변동폭", "num", "desc"),
+        ("공시<br><span class='sub'>전일 접수</span>", "num", "desc"),
+        ("뉴스<br><span class='sub'>호재-악재</span>", "num", "desc"),
     ]
     th = "".join(f"<th data-sort='{t}' data-first='{d}' aria-sort='none' "
                  f"title='클릭하면 이 열 기준으로 재정렬'>{label}<span class='arrow'></span></th>"
@@ -359,8 +361,39 @@ def _dt_rows(items: list[dict]) -> str:
                 f"<td data-v='{x['hit_prob']:.1f}'>{hit}</td>"
                 f"<td data-v='{x['pat_n']}' class='sub'>{x['pat_n']:,}</td>"
                 f"<td data-v='{x['avg_range']:.2f}' class='sub'>{x['avg_range']:.1f}%</td>"
+                f"{_disc_cell(x)}{_news_cell(x)}"
                 f"</tr>")
     return out
+
+
+def _disc_cell(x: dict) -> str:
+    """전일 접수 공시 — 카테고리와 학습된 효과(%p). 위험 공시는 빨갛게."""
+    cats = x.get("cats") or []
+    if not cats:
+        return "<td data-v='0' class='sub'>-</td>"
+    shown = x.get("evt_shown", 0.0) or 0.0
+    hard = x.get("hard") or []
+    body = ", ".join(escape(c) for c in cats[:3])
+    if len(cats) > 3:
+        body += f" +{len(cats) - 3}"
+    if hard:
+        return (f"<td data-v='{shown:.3f}' class='reason' style='text-align:left'>"
+                f"<b style='color:#c0392b'>⛔ {escape(hard[0])}</b><br>"
+                f"<span class='sub'>{body}</span></td>")
+    tag = f"<br><span class='sub'>{shown:+.2f}%p</span>" if abs(shown) >= 0.01 else ""
+    return (f"<td data-v='{shown:.3f}' class='reason' style='text-align:left'>"
+            f"<span class='sub'>{body}</span>{tag}</td>")
+
+
+def _news_cell(x: dict) -> str:
+    n = x.get("news") or {}
+    if not n or not n.get("n"):
+        return "<td data-v='-99' class='sub'>-</td>"
+    net = int(n.get("pos", 0)) - int(n.get("neg", 0))
+    icon = {"호재": "🟢", "악재": "🔴"}.get(n.get("tone"), "⚪")
+    tip = escape(" / ".join(i["title"][:40] for i in n.get("items", [])[:2]))
+    return (f"<td data-v='{net}' title=\"{tip}\">{icon}<br>"
+            f"<span class='sub'>{net:+d}</span></td>")
 
 
 def _pattern_table(d: dict) -> str:
@@ -391,6 +424,84 @@ def _pattern_table(d: dict) -> str:
     예 <code>UDD</code> = 급등 뒤 2일 연속 급락 → 다음 날 반등 경향</div>"""
 
 
+def _disclosure_block(d: dict) -> str:
+    """공시 축 — 학습된 카테고리 효과, 결합 기여도, 제외 종목, 전일 접수 공시."""
+    dis = d.get("disclosure") or {}
+    es = d.get("events") or {}
+    if not dis.get("enabled"):
+        return ""
+    m = d["model"]
+    gain = m.get("evt_gain") or {}
+
+    def rows(items, mark):
+        return "".join(
+            f"<tr><td>{mark}</td><td class='sub'>{x['market']}</td>"
+            f"<td style='text-align:left'>{escape(x['category'])}</td>"
+            f"<td><b>{x['pnl']:+.2f}%</b> <span class='sub'>(시장 {x['mu']:+.2f}%)</span></td>"
+            f"<td>{x['hit']:.0f}% <span class='sub'>(평균 {x['base']:.0f}%)</span></td>"
+            f"<td class='sub'>{x['n']:,}</td></tr>" for x in items)
+
+    eff_table = ""
+    if es.get("best"):
+        eff_table = f"""
+    <b>📑 학습된 공시 효과</b>
+    <span class="sub">카테고리 {es['count']}종(표본 {es['min_n']}건 이상) · 호재/악재를 데이터가 판정</span>
+    <table class="grid">
+      <tr><th></th><th>시장</th><th>공시 유형</th><th>다음날 평균손익</th>
+          <th>+{d['target_pct']:.0f}% 도달률</th><th>표본</th></tr>
+      {rows(es['best'][:6], '🟢')}{rows(es['worst'][:6], '🔴')}
+    </table>"""
+
+    contrib = ""
+    if gain:
+        used = "순위에 반영" if es.get("used") else "순위에 미반영"
+        contrib = f"""
+      <b>공시 결합 기여도</b> — {gain['pairs']}개 모델 조합 중 {gain['win']}개에서만 초과수익이 올라갔고,
+      평균 변화는 <b>{gain['mean']:+.3f}%p</b>(최대 {gain['max']:+.3f} / 최소 {gain['min']:+.3f})입니다.
+      채택 기준 {gain['min_gain']:+.2f}%p를 넘지 못하면 단순한 모델을 쓰므로 현재는 <b>{used}</b>입니다.<br>
+      <span class="sub">공시 유형별 효과 자체는 의미가 읽히지만(아래 표), 하루 500종목 중 공시가 있는 종목이
+      50~60개뿐이라 상위 20 선별에는 거의 영향을 주지 못합니다. 위험 공시 제외는 이와 무관하게 항상 적용됩니다.</span>"""
+
+    excluded = [x for x in (dis.get("pending_list") or []) if x.get("hard")]
+    exc_html = ""
+    if excluded:
+        lis = "".join(f"<li><b>{escape(x['name'])}</b> <span class='sub'>{escape(x['code'])}</span> — "
+                      f"<span style='color:#c0392b'>{escape(x['category'])}</span> "
+                      f"<span class='sub'>{escape(x['title'][:70])}</span></li>" for x in excluded[:10])
+        exc_html = f"""
+    <div class="gate stop"><b>⛔ 위험 공시로 매수 후보에서 제외 ({len(excluded)}종목)</b>
+      <ul>{lis}</ul>
+      <span class="sub">상장폐지·감사의견거절·횡령·회생절차 등은 패턴과 무관하게 제외합니다.
+      모회사가 자회사 건을 공시한 경우까지 걸러지지 않아 과도한 제외일 수 있으니 제목을 직접 확인하세요.</span>
+    </div>"""
+
+    notable = [x for x in (dis.get("pending_list") or [])
+               if x["category"] not in ("정기보고서", "증권발행", "주주·지분", "기타",
+                                        "IR개최", "임원변경", "감사보고서")][:12]
+    not_html = ""
+    if notable:
+        lis = "".join(f"<li><b>{escape(x['name'])}</b> "
+                      f"<span class='sub'>[{escape(x['category'])}]</span> "
+                      f"{escape(x['title'][:70])}</li>" for x in notable)
+        not_html = f"""
+    <b>🗂 기준일 이후 접수된 주요 공시</b>
+    <span class="sub">전체 {dis['pending']}건 / {dis['pending_stocks']}종목 중 형식적 공시 제외</span>
+    <ul>{lis}</ul>"""
+
+    return f"""
+    <div class="reb">
+      <b>공시</b> DART 전체공시 {dis['rows']:,}건({dis['days']}일) → 유니버스 {dis['matched']:,}건 ·
+      기준일 이후 {dis['pending']}건/{dis['pending_stocks']}종목<br>
+      <span class="sub">접수일 다음 거래일에 배정 — 장 마감 후 공시가 다음 날 시가에 반영된다고 보고,
+      브리핑이 06:07에 도는 만큼 당일 오전 공시는 쓰지 않습니다(백테스트와 실제 가용정보 일치).</span><br>
+      {contrib}
+    </div>
+    {exc_html}
+    {eff_table}
+    {not_html}
+"""
+
+
 def _daytrade_block(A: dict) -> str:
     d = A.get("daytrade") or {}
     if not d or not d.get("buy"):
@@ -398,7 +509,8 @@ def _daytrade_block(A: dict) -> str:
     g, m = d["gate"], d["model"]
     gate_reasons = "<br>".join(f"· {r}" for r in g["reasons"])
     mt = "".join(
-        f"<tr><td>{t['model']}</td><td>{t['k']}일</td><td>{t['top_pnl']:+.2f}%</td>"
+        f"<tr><td>{t['model']}</td><td>{t['k']}일</td>"
+        f"<td>{'O' if t.get('use_evt') else 'X'}</td><td>{t['top_pnl']:+.2f}%</td>"
         f"<td>{t['base_pnl']:+.2f}%</td><td><b>{t['edge']:+.2f}%p</b></td>"
         f"<td>{t['bot_pnl']:+.2f}%</td><td>{t['top_hit']:.0f}%</td><td>{t['win_days']:.0f}%</td></tr>"
         for t in d.get("model_table", [])[:5])
@@ -435,12 +547,15 @@ def _daytrade_block(A: dict) -> str:
 
     {_pattern_table(d)}
 
+    {_disclosure_block(d)}
+
     <table class="grid" style="margin-top:8px">
-      <tr><th>모델</th><th>패턴길이</th><th>상위{len(d['buy'])} 일평균</th><th>시장평균</th>
+      <tr><th>모델</th><th>패턴길이</th><th>공시</th><th>상위{len(d['buy'])} 일평균</th><th>시장평균</th>
           <th>초과</th><th>하위{len(d['avoid'])}</th><th>도달률</th><th>승일비율</th></tr>
       {mt}
     </table>
-    <div class="sub">모델 후보 비교(초과수익 상위 5) — M1 패턴만 / M2 +종목효과 / M3 +종목×패턴 잔차</div>
+    <div class="sub">모델 후보 비교(초과수익 상위 5) — M1 패턴만 / M2 +종목효과 / M3 +종목×패턴 잔차 ·
+    '공시' 열은 공시 효과를 순위에 섞었는지</div>
 """
 
 

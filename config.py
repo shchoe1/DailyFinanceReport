@@ -120,3 +120,9 @@ def stock_api_get(path: str, params: dict | None = None, timeout: int = 15) -> l
     if isinstance(data, dict) and "content" in data:
         return data["content"]
     return data
+
+# --- 공시·뉴스 결합 (데이트레이딩 스크리너) ---
+RUN_DISCLOSURE = os.getenv("RUN_DISCLOSURE", "1") == "1"   # DART 전체공시 수집·학습
+DT_DISC_DAYS = int(os.getenv("DT_DISC_DAYS", "200"))       # 공시 학습 기간(달력일)
+RUN_STOCK_NEWS = os.getenv("RUN_STOCK_NEWS", "1") == "1"   # 종목별 호재/악재 뉴스 수집
+DT_NEWS_N = int(os.getenv("DT_NEWS_N", "10"))              # 뉴스 조회할 상·하위 종목수
