@@ -1,6 +1,7 @@
 """리포트 생성 — 상세 HTML(로컬 저장) + 카카오 '나에게 보내기'용 200자 이하 메시지 청크."""
 from __future__ import annotations
 import datetime as dt
+from html import escape
 from config import REPORTS_DIR
 
 ARROW = {"매수": "🟢매수", "매도": "🔴매도", "중립": "⚪중립"}
@@ -271,23 +272,94 @@ def _news_block(A: dict) -> str:
 
 GATE_CSS = {"적극 진입": "go", "선별 진입": "go2", "관망": "wait", "진입 회피": "stop"}
 
+# 정렬 토글 — 제목줄 클릭 시 해당 열 기준 재정렬(다시 클릭하면 역순).
+# 표시값("+0.70%", "385,500", "54% (평균 46%)")을 파싱하지 않고 각 셀의 data-v(원시값)로 정렬한다.
+SORT_ASSETS = """
+<style>
+ table.sortable th{cursor:pointer;user-select:none;white-space:nowrap}
+ table.sortable th:hover{background:#eef6ff}
+ table.sortable th .arrow{font-size:9px;margin-left:3px;color:#aaa}
+ table.sortable th .arrow::after{content:"\\2195"}
+ table.sortable th.asc .arrow,table.sortable th.desc .arrow{color:#2b6}
+ table.sortable th.asc .arrow::after{content:"\\25B2"}
+ table.sortable th.desc .arrow::after{content:"\\25BC"}
+</style>
+<script>
+(function(){
+  function val(cell){ return cell.getAttribute('data-v'); }
+  document.querySelectorAll('table.sortable').forEach(function(table){
+    var ths = Array.prototype.slice.call(table.querySelectorAll('thead th'));
+    ths.forEach(function(th, idx){
+      th.addEventListener('click', function(){
+        var type = th.getAttribute('data-sort') || 'text';
+        var cur = th.classList.contains('asc') ? 'asc'
+                : th.classList.contains('desc') ? 'desc' : null;
+        var dir = cur ? (cur === 'asc' ? 'desc' : 'asc')
+                      : (th.getAttribute('data-first') || (type === 'num' ? 'desc' : 'asc'));
+        ths.forEach(function(o){ o.classList.remove('asc','desc'); o.setAttribute('aria-sort','none'); });
+        th.classList.add(dir);
+        th.setAttribute('aria-sort', dir === 'asc' ? 'ascending' : 'descending');
+        var body = table.tBodies[0], sign = (dir === 'asc' ? 1 : -1);
+        var rows = Array.prototype.slice.call(body.rows);
+        rows.sort(function(a, b){
+          var x = val(a.cells[idx]), y = val(b.cells[idx]);
+          if (type === 'num'){
+            var nx = parseFloat(x), ny = parseFloat(y);
+            if (isNaN(nx)) nx = -Infinity;
+            if (isNaN(ny)) ny = -Infinity;
+            return (nx - ny) * sign;
+          }
+          return String(x == null ? '' : x).localeCompare(String(y == null ? '' : y), 'ko') * sign;
+        });
+        rows.forEach(function(r){ body.appendChild(r); });
+      });
+    });
+  });
+})();
+</script>"""
+
+
+def _dt_head(k: int, target: float) -> str:
+    """정렬 가능한 제목줄. (라벨, 정렬타입, 첫 클릭 방향)"""
+    cols = [
+        ("#", "num", "asc"),
+        ("종목", "text", "asc"),
+        ("시장", "text", "asc"),
+        ("종가", "num", "desc"),
+        ("직전일", "num", "desc"),
+        (f"최근 {k}일 패턴", "text", "asc"),
+        ("기대수익<br><span class='sub'>비용차감</span>", "num", "desc"),
+        (f"+{target:.0f}% 도달확률", "num", "desc"),
+        ("패턴<br>표본", "num", "desc"),
+        ("20일<br>변동폭", "num", "desc"),
+    ]
+    th = "".join(f"<th data-sort='{t}' data-first='{d}' aria-sort='none' "
+                 f"title='클릭하면 이 열 기준으로 재정렬'>{label}<span class='arrow'></span></th>"
+                 for label, t, d in cols)
+    return f"<thead><tr>{th}</tr></thead>"
+
 
 def _dt_rows(items: list[dict]) -> str:
     out = ""
     for i, x in enumerate(items, 1):
         cls = "dn" if x["chg"] < 0 else "up"
+        name, code = escape(str(x["name"])), escape(str(x["code"]))
         hit = (f"{x['hit_prob']:.0f}% <span class='sub'>(평균 {x['base_hit']:.0f}%)</span>"
                if x["hit_prob"] == x["hit_prob"] else "-")
-        out += (f"<tr><td>{i}</td>"
-                f"<td style='text-align:left'><b>{x['name']}</b> <span class='sub'>{x['code']}</span></td>"
-                f"<td class='sub'>{x['market']}</td>"
-                f"<td>{x['close']:,.0f}</td>"
-                f"<td class='{cls}'>{x['chg']:+.2f}%</td>"
-                f"<td style='text-align:left' class='reason'>{x['pattern_text']}</td>"
-                f"<td><b>{x['ev']:+.2f}%</b></td>"
-                f"<td>{hit}</td>"
-                f"<td class='sub'>{x['pat_n']:,}</td>"
-                f"<td class='sub'>{x['avg_range']:.1f}%</td></tr>")
+        out += (f"<tr>"
+                f"<td data-v='{i}'>{i}</td>"
+                f"<td data-v=\"{name}\" style='text-align:left'>"
+                f"<b>{name}</b> <span class='sub'>{code}</span></td>"
+                f"<td data-v='{x['market']}' class='sub'>{x['market']}</td>"
+                f"<td data-v='{x['close']:.0f}'>{x['close']:,.0f}</td>"
+                f"<td data-v='{x['chg']:.2f}' class='{cls}'>{x['chg']:+.2f}%</td>"
+                f"<td data-v='{x['pattern']}' style='text-align:left' class='reason'>"
+                f"{x['pattern_text']}</td>"
+                f"<td data-v='{x['ev']:.3f}'><b>{x['ev']:+.2f}%</b></td>"
+                f"<td data-v='{x['hit_prob']:.1f}'>{hit}</td>"
+                f"<td data-v='{x['pat_n']}' class='sub'>{x['pat_n']:,}</td>"
+                f"<td data-v='{x['avg_range']:.2f}' class='sub'>{x['avg_range']:.1f}%</td>"
+                f"</tr>")
     return out
 
 
@@ -330,11 +402,8 @@ def _daytrade_block(A: dict) -> str:
         f"<td>{t['base_pnl']:+.2f}%</td><td><b>{t['edge']:+.2f}%p</b></td>"
         f"<td>{t['bot_pnl']:+.2f}%</td><td>{t['top_hit']:.0f}%</td><td>{t['win_days']:.0f}%</td></tr>"
         for t in d.get("model_table", [])[:5])
-    hdr = ("<tr><th>#</th><th>종목</th><th>시장</th><th>종가</th><th>직전일</th>"
-           f"<th>최근 {m['k']}일 패턴</th><th>기대수익<br><span class='sub'>비용차감</span></th>"
-           f"<th>+{d['target_pct']:.0f}% 도달확률</th><th>패턴<br>표본</th>"
-           "<th>20일<br>변동폭</th></tr>")
-    return f"""
+    hdr = _dt_head(m["k"], d["target_pct"])
+    return f"""{SORT_ASSETS}
     <h2>⚡ 단기 데이트레이딩 후보 <span class="sub">목표 +{d['target_pct']:.1f}% 당일 청산 · 기준일 {d['asof']} 종가</span></h2>
 
     <div class="gate {GATE_CSS.get(g['state'], 'wait')}">
@@ -354,10 +423,12 @@ def _daytrade_block(A: dict) -> str:
     </div>
 
     <b>🟢 투자 가능 TOP {len(d['buy'])}</b>
-    <table class="grid">{hdr}{_dt_rows(d['buy'])}</table>
+    <span class="sub">제목줄을 누르면 그 기준으로 재정렬 (한 번 더 누르면 역순)</span>
+    <table class="grid sortable">{hdr}<tbody>{_dt_rows(d['buy'])}</tbody></table>
 
     <b>🔴 투자 지양 BOTTOM {len(d['avoid'])}</b>
-    <table class="grid">{hdr}{_dt_rows(d['avoid'])}</table>
+    <span class="sub">제목줄을 누르면 그 기준으로 재정렬 · <b>#</b> 열을 누르면 원래 순서로 복귀</span>
+    <table class="grid sortable">{hdr}<tbody>{_dt_rows(d['avoid'])}</tbody></table>
     <div class="sub">패턴 기호: 급락(≤-3%) 하락(-3~-1%) 보합(-1~+1%) 상승(+1~+3%) 급등(≥+3%) ·
     도달확률 = 과거 동일패턴 다음 날 장중 +{d['target_pct']:.0f}% 도달 빈도(표본이 적으면 시장평균 쪽으로 축소 보정) ·
     매수후보는 <b>도달확률 ≥ 시장평균</b>, <b>20일 변동폭 ≥ {d['target_pct']:.0f}%</b>, <b>표본 ≥ 15건</b>을 모두 통과한 종목만</div>
