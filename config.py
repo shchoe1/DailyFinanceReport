@@ -73,3 +73,50 @@ US_TO_KR = {
     "XLV":  ["제약/바이오"],
     "XLB":  ["철강/소재"],
 }
+
+
+# --- 단기 데이트레이딩 스크리너 ---
+RUN_DAYTRADE = os.getenv("RUN_DAYTRADE", "1") == "1"
+DT_TARGET_PCT = float(os.getenv("DT_TARGET_PCT", "2.0"))      # 목표 수익률(%) — 장중 도달 시 매도
+DT_COST_PCT = float(os.getenv("DT_COST_PCT", "0.20"))         # 왕복 비용(거래세+수수료+슬리피지, %)
+DT_MONTHS = int(os.getenv("DT_MONTHS", "6"))                  # 학습 기간(개월)
+DT_TOP_KOSPI = int(os.getenv("DT_TOP_KOSPI", "300"))          # 코스피 시총상위 유니버스
+DT_TOP_KOSDAQ = int(os.getenv("DT_TOP_KOSDAQ", "300"))        # 코스닥 시총상위 유니버스
+DT_MIN_TVALUE = float(os.getenv("DT_MIN_TVALUE", "50"))       # 최소 거래대금(억) — 진입·청산 유동성
+DT_MIN_PRICE = int(os.getenv("DT_MIN_PRICE", "2000"))         # 최소 주가(원) — 호가단위 슬리피지 회피
+DT_LIST_N = int(os.getenv("DT_LIST_N", "20"))                 # 추천/지양 각 종목 수
+OHLCV_DIR = DATA_DIR / "ohlcv"
+
+
+def naver_api_session() -> requests.Session:
+    """네이버 모바일 증권 JSON API용 세션 (PC 시총 페이지는 SPA 개편으로 테이블 소실)."""
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"),
+        "Referer": "https://m.stock.naver.com/",
+        "Accept": "application/json",
+    })
+    return s
+
+
+# --- 신 네이버 증권 SPA 백엔드 ---
+# finance.naver.com 의 증시자금동향·업종 페이지는 Next.js SPA로 개편되어 HTML 테이블이 없다.
+# 그 페이지들이 실제로 호출하는 JSON API가 stock.naver.com/api 이며, 같은 경로를
+# finance.naver.com 으로 부르면 에러 페이지가 오므로 호스트를 반드시 이쪽으로 둔다.
+STOCK_API = "https://stock.naver.com/api"
+
+
+def stock_api_get(path: str, params: dict | None = None, timeout: int = 15) -> list | dict:
+    """stock.naver.com/api JSON 호출. 페이징 응답({content:[…]})이면 content를 돌려준다."""
+    r = requests.get(
+        f"{STOCK_API}{path}", params=params, timeout=timeout,
+        headers={"User-Agent": UA,
+                 "Accept": "application/json, text/plain, */*",
+                 "Accept-Language": "ko-KR,ko;q=0.9",
+                 "Referer": "https://finance.naver.com/"})
+    r.raise_for_status()
+    data = r.json()
+    if isinstance(data, dict) and "content" in data:
+        return data["content"]
+    return data

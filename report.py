@@ -24,6 +24,24 @@ def kakao_chunks(A: dict, today: str, gen_at: str | None = None) -> list[str]:
             f"→ {tone['tone']}")
     msgs.append(head[:200])
 
+    # 1.5) 단기 데이트레이딩 — 매크로 게이트 + 추천/지양 상위
+    d = A.get("daytrade") or {}
+    if d.get("buy"):
+        g, m = d["gate"], d["model"]
+        msgs.append((f"⚡단기매매 게이트: {g['state']}\n"
+                     f"점수 {g['score']:+.2f} · 권장 최대 {g['max_positions']}종목\n"
+                     f"{g['advice']}\n"
+                     f"목표 +{d['target_pct']:.0f}% 당일청산")[:200])
+        def nm(x):
+            return f"{x['name']}({x['hit_prob']:.0f}%)"
+        msgs.append((f"🟢매수후보 TOP5 (도달확률)\n"
+                     + "\n".join(f"{i}. {nm(x)} {x['ev']:+.2f}%"
+                                 for i, x in enumerate(d["buy"][:5], 1)))[:200])
+        msgs.append((f"🔴지양 TOP5 (기대수익)\n"
+                     + " / ".join(f"{x['name']}({x['ev']:+.1f}%)" for x in d["avoid"][:5])
+                     + f"\n검증{m['days']}일: 상위 {m['top_pnl']:+.2f}% vs 시장 "
+                       f"{m['base_pnl']:+.2f}% → {m['verdict']}")[:200])
+
     # 2) 코스피 투자자별 예측
     for mk in ("KOSPI", "KOSDAQ"):
         m = A["markets"].get(mk)
@@ -251,6 +269,110 @@ def _news_block(A: dict) -> str:
     <div class="sub">🔴High 🟠Medium 🟡Low 영향도 · 시각은 KST</div>"""
 
 
+GATE_CSS = {"적극 진입": "go", "선별 진입": "go2", "관망": "wait", "진입 회피": "stop"}
+
+
+def _dt_rows(items: list[dict]) -> str:
+    out = ""
+    for i, x in enumerate(items, 1):
+        cls = "dn" if x["chg"] < 0 else "up"
+        hit = (f"{x['hit_prob']:.0f}% <span class='sub'>(평균 {x['base_hit']:.0f}%)</span>"
+               if x["hit_prob"] == x["hit_prob"] else "-")
+        out += (f"<tr><td>{i}</td>"
+                f"<td style='text-align:left'><b>{x['name']}</b> <span class='sub'>{x['code']}</span></td>"
+                f"<td class='sub'>{x['market']}</td>"
+                f"<td>{x['close']:,.0f}</td>"
+                f"<td class='{cls}'>{x['chg']:+.2f}%</td>"
+                f"<td style='text-align:left' class='reason'>{x['pattern_text']}</td>"
+                f"<td><b>{x['ev']:+.2f}%</b></td>"
+                f"<td>{hit}</td>"
+                f"<td class='sub'>{x['pat_n']:,}</td>"
+                f"<td class='sub'>{x['avg_range']:.1f}%</td></tr>")
+    return out
+
+
+def _pattern_table(d: dict) -> str:
+    """모델이 실제로 학습한 패턴 순위 — 규칙성을 눈으로 확인하는 용도."""
+    pt = d.get("patterns") or {}
+    if not pt.get("best"):
+        return ""
+
+    def rows(items, mark):
+        out = ""
+        for x in items:
+            out += (f"<tr><td>{mark}</td><td class='sub'>{x['market']}</td>"
+                    f"<td><code>{x['pattern']}</code></td>"
+                    f"<td style='text-align:left'>{x['text']}</td>"
+                    f"<td><b>{x['pnl']:+.2f}%</b> <span class='sub'>(시장 {x['mu']:+.2f}%)</span></td>"
+                    f"<td>{x['hit']:.0f}% <span class='sub'>(평균 {x['base']:.0f}%)</span></td>"
+                    f"<td class='sub'>{x['n']:,}</td></tr>")
+        return out
+
+    return f"""
+    <b>📐 학습된 패턴 순위</b> <span class="sub">직전 {pt['k']}일 패턴 {pt['count']}종 (표본 {pt['min_n']}건 이상)</span>
+    <table class="grid">
+      <tr><th></th><th>시장</th><th>패턴</th><th>해석</th><th>다음날 평균손익</th>
+          <th>+{d['target_pct']:.0f}% 도달률</th><th>표본</th></tr>
+      {rows(pt['best'], '🟢')}{rows(pt['worst'], '🔴')}
+    </table>
+    <div class="sub">패턴 기호열은 오래된 날 → 최근 날 순서 ·
+    예 <code>UDD</code> = 급등 뒤 2일 연속 급락 → 다음 날 반등 경향</div>"""
+
+
+def _daytrade_block(A: dict) -> str:
+    d = A.get("daytrade") or {}
+    if not d or not d.get("buy"):
+        return ""
+    g, m = d["gate"], d["model"]
+    gate_reasons = "<br>".join(f"· {r}" for r in g["reasons"])
+    mt = "".join(
+        f"<tr><td>{t['model']}</td><td>{t['k']}일</td><td>{t['top_pnl']:+.2f}%</td>"
+        f"<td>{t['base_pnl']:+.2f}%</td><td><b>{t['edge']:+.2f}%p</b></td>"
+        f"<td>{t['bot_pnl']:+.2f}%</td><td>{t['top_hit']:.0f}%</td><td>{t['win_days']:.0f}%</td></tr>"
+        for t in d.get("model_table", [])[:5])
+    hdr = ("<tr><th>#</th><th>종목</th><th>시장</th><th>종가</th><th>직전일</th>"
+           f"<th>최근 {m['k']}일 패턴</th><th>기대수익<br><span class='sub'>비용차감</span></th>"
+           f"<th>+{d['target_pct']:.0f}% 도달확률</th><th>패턴<br>표본</th>"
+           "<th>20일<br>변동폭</th></tr>")
+    return f"""
+    <h2>⚡ 단기 데이트레이딩 후보 <span class="sub">목표 +{d['target_pct']:.1f}% 당일 청산 · 기준일 {d['asof']} 종가</span></h2>
+
+    <div class="gate {GATE_CSS.get(g['state'], 'wait')}">
+      <b>매크로 게이트: {g['state']}</b> (종합점수 {g['score']:+.2f} · 권장 최대 {g['max_positions']}종목)<br>
+      <span class="sub">{g['advice']}</span><br>
+      <div class="reason" style="margin-top:6px">{gate_reasons}</div>
+    </div>
+
+    <div class="reb">
+      <b>모델</b> {m['model']} / 패턴길이 {m['k']}일 — 유니버스 {d['universe']}종목 · 학습표본 {d['samples']:,}건 ({d['sessions']}영업일)<br>
+      <b>전진검증({m['days']}영업일)</b> 상위 {len(d['buy'])}종목 일평균 <b>{m['top_pnl']:+.2f}%</b> ·
+      시장평균 {m['base_pnl']:+.2f}% · <b>초과 {m['edge']:+.2f}%p → {m['verdict']}</b> ·
+      하위 {len(d['avoid'])}종목 {m['bot_pnl']:+.2f}%(스프레드 {m['spread']:+.2f}%p) ·
+      목표도달률 {m['top_hit']:.0f}% · 플러스로 끝난 날 {m['win_days']:.0f}%<br>
+      <span class="sub">진입=시가 / 청산=목표도달 시 +{d['target_pct']:.1f}%, 미도달 시 종가 ·
+      왕복비용 {d['cost_pct']:.2f}% 차감 · 학습은 해당일 이전 데이터만 사용(미래참조 없음)</span>
+    </div>
+
+    <b>🟢 투자 가능 TOP {len(d['buy'])}</b>
+    <table class="grid">{hdr}{_dt_rows(d['buy'])}</table>
+
+    <b>🔴 투자 지양 BOTTOM {len(d['avoid'])}</b>
+    <table class="grid">{hdr}{_dt_rows(d['avoid'])}</table>
+    <div class="sub">패턴 기호: 급락(≤-3%) 하락(-3~-1%) 보합(-1~+1%) 상승(+1~+3%) 급등(≥+3%) ·
+    도달확률 = 과거 동일패턴 다음 날 장중 +{d['target_pct']:.0f}% 도달 빈도(표본이 적으면 시장평균 쪽으로 축소 보정) ·
+    매수후보는 <b>도달확률 ≥ 시장평균</b>, <b>20일 변동폭 ≥ {d['target_pct']:.0f}%</b>, <b>표본 ≥ 15건</b>을 모두 통과한 종목만</div>
+
+    {_pattern_table(d)}
+
+    <table class="grid" style="margin-top:8px">
+      <tr><th>모델</th><th>패턴길이</th><th>상위{len(d['buy'])} 일평균</th><th>시장평균</th>
+          <th>초과</th><th>하위{len(d['avoid'])}</th><th>도달률</th><th>승일비율</th></tr>
+      {mt}
+    </table>
+    <div class="sub">모델 후보 비교(초과수익 상위 5) — M1 패턴만 / M2 +종목효과 / M3 +종목×패턴 잔차</div>
+"""
+
+
 def build_html(A: dict, today: str, gen_at: str | None = None) -> str:
     gen_at = gen_at or today
     tone = A["us_tone"]
@@ -280,8 +402,18 @@ def build_html(A: dict, today: str, gen_at: str | None = None) -> str:
         </div>
         """
 
-    kr_top = "".join(f"<li>{s['chg_pct']:+.2f}% {s['name']}</li>" for s in A["kr_sector_top"])
-    kr_bot = "".join(f"<li>{s['chg_pct']:+.2f}% {s['name']}</li>" for s in A["kr_sector_bottom"])
+    def sector_li(s: dict) -> str:
+        extra = ""
+        if s.get("rise") is not None and (s.get("rise") or s.get("fall")):
+            extra += f" <span class='sub'>상승 {s['rise']}/하락 {s['fall']}</span>"
+        if s.get("chg_3d") is not None:
+            extra += f" <span class='sub'>· 3일 {s['chg_3d']:+.2f}%</span>"
+        if s.get("leaders"):
+            extra += f" <span class='sub'>· {', '.join(s['leaders'][:2])}</span>"
+        return f"<li><b>{s['chg_pct']:+.2f}%</b> {s['name']}{extra}</li>"
+
+    kr_top = "".join(sector_li(s) for s in A["kr_sector_top"])
+    kr_bot = "".join(sector_li(s) for s in A["kr_sector_bottom"])
 
     return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -298,6 +430,10 @@ def build_html(A: dict, today: str, gen_at: str | None = None) -> str:
  .cols{{display:flex;gap:16px;flex-wrap:wrap}} .cols>div{{flex:1;min-width:240px}}
  ul{{margin:.3em 0;padding-left:18px;font-size:13px}}
  .disc{{color:#999;font-size:11px;margin-top:20px;border-top:1px solid #ddd;padding-top:10px}}
+ .gate{{border-radius:8px;padding:10px 14px;margin:8px 0;font-size:14px;border:1px solid}}
+ .gate.go{{background:#e9f9ee;border-color:#8bd9a6}} .gate.go2{{background:#f2fbf4;border-color:#bfe6cc}}
+ .gate.wait{{background:#fff8e6;border-color:#f0e0a0}} .gate.stop{{background:#fdecec;border-color:#f3b6b6}}
+ td.up{{color:#c0392b}} td.dn{{color:#1558b0}}
 </style></head><body>
 <h1>📈 {gen_at} 한국증시 수급 브리핑</h1>
 <div class="tone">
@@ -310,6 +446,8 @@ def build_html(A: dict, today: str, gen_at: str | None = None) -> str:
 {_indices_table(A)}
 
 {_macro_block(A)}
+
+{_daytrade_block(A)}
 
 {_news_block(A)}
 
@@ -328,7 +466,10 @@ def build_html(A: dict, today: str, gen_at: str | None = None) -> str:
 
 <div class="disc">
  ⚠️ 본 리포트는 KRX 대체(네이버 금융)·yfinance 공개데이터 기반의 <b>확률적 휴리스틱 추정</b>입니다.
- 외국인·기관·개인의 실제 당일 매매를 보장하지 않으며, 투자 판단의 책임은 이용자 본인에게 있습니다.
+ 외국인·기관·개인의 실제 당일 매매를 보장하지 않으며, 투자 판단의 책임은 이용자 본인에게 있습니다.<br>
+ ⚠️ 단기 데이트레이딩 후보는 과거 6개월 등락패턴의 <b>통계적 경향</b>일 뿐 수익을 보장하지 않습니다.
+ 검증 수치는 시가 체결·지정가 도달을 가정한 이론값으로, 실제로는 슬리피지·미체결·거래정지·
+ 유니버스 생존편향(현재 시점 상위 종목으로 과거를 평가)이 성과를 낮출 수 있습니다. 투자 권유가 아닙니다.
  생성: {gen_at} (자동)
 </div>
 </body></html>"""

@@ -9,7 +9,7 @@ import sys
 import datetime as dt
 import traceback
 
-from config import SEND_KAKAO, SEND_TELEGRAM, KAKAO_TOKEN_FILE
+from config import SEND_KAKAO, SEND_TELEGRAM, KAKAO_TOKEN_FILE, RUN_DAYTRADE
 from sources.investors import load_and_update
 from sources.nasdaq import fetch_nasdaq, fetch_usdkrw
 from sources.sectors_kr import fetch_kr_sectors
@@ -98,6 +98,17 @@ def main() -> int:
         return 2
 
     A = build_analysis(inv, nasdaq, krs, deposit, fx, stocks, news)
+
+    # 단기 데이트레이딩 스크리너 (매크로 게이트 + 6개월 등락패턴 학습)
+    if RUN_DAYTRADE:
+        try:
+            from daytrade import build_daytrade
+            log("단기 데이트레이딩 스크리너 실행…")
+            A["daytrade"] = build_daytrade(A, now_kst=now_kst, log=log)
+        except Exception as e:
+            log(f"[경고] 데이트레이딩 스크리너 실패: {e}")
+            traceback.print_exc()
+
     path = save_html(A, today, gen_at)
     log(f"HTML 리포트 저장: {path}")
 
