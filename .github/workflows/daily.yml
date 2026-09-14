@@ -26,16 +26,25 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      # 클라우드 실행기는 매번 빈 상태로 시작 → data/(공시 캐시·일봉·예측 로그북·복기)를
+      # 실행 사이에 이어 쓰도록 캐시로 보존. 가장 최근에 저장된 data-* 를 복원한다.
+      - name: Restore data cache
+        uses: actions/cache/restore@v6
+        with:
+          path: data
+          key: data-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: data-
 
       - name: Generate report & send KakaoTalk
         env:
@@ -50,14 +59,21 @@ jobs:
           PYTHONUTF8: "1"
         run: python main.py
 
+      # 배포가 실패해도 이번 실행에서 쌓은 데이터는 남도록 리포트 생성 직후 저장
+      - name: Save data cache
+        uses: actions/cache/save@v6
+        with:
+          path: data
+          key: data-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
       - name: Deploy to GitHub Pages
         id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
   keepalive:
     # 공개 저장소는 60일간 커밋이 없으면 GitHub가 예약 실행을 자동 중지함(disabled_inactivity).
@@ -67,7 +83,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Empty commit if idle 30+ days
         run: |
