@@ -56,3 +56,24 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deploy
         uses: actions/deploy-pages@v4
+
+  keepalive:
+    # 공개 저장소는 60일간 커밋이 없으면 GitHub가 예약 실행을 자동 중지함(disabled_inactivity).
+    # 마지막 커밋이 30일을 넘으면 빈 커밋을 하나 남겨 그 타이머를 초기화한다.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Empty commit if idle 30+ days
+        run: |
+          days=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "마지막 커밋: ${days}일 전"
+          if [ "$days" -ge 30 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "keepalive: 예약 실행 자동중지 방지 (${days}일 무커밋)"
+            git push
+          fi
