@@ -6,6 +6,22 @@ from config import REPORTS_DIR
 
 ARROW = {"매수": "🟢매수", "매도": "🔴매도", "중립": "⚪중립"}
 
+# 종목명 클릭 시 이동할 상세 페이지. 네이버 모바일 종목 페이지는 일봉·주봉 차트와
+# 거래량·투자자별 매매가 한 화면에 있어 주간 흐름을 바로 볼 수 있다.
+# 리포트를 주로 폰(카톡 '자세히 보기')에서 열기 때문에 모바일 주소를 기본으로 쓴다.
+# PC 화면을 선호하면 https://stock.naver.com/domestic/stock/{code}/price 로 바꾸면 된다.
+STOCK_URL = "https://m.stock.naver.com/domestic/stock/{code}/total"
+
+
+def _link(code: str, label: str, cls: str = "", bold: bool = False) -> str:
+    """종목 상세(네이버 증권) 링크. 코드가 없으면 글자만 돌려준다."""
+    text = f"<b>{escape(label)}</b>" if bold else escape(label)
+    code = str(code or "").strip()
+    if not code.isdigit():
+        return text
+    return (f"<a href='{STOCK_URL.format(code=code)}' target='_blank' rel='noopener' "
+            f"class='slink {cls}' title='{escape(label)} 상세·차트 (네이버 증권)'>{text}</a>")
+
 
 def _f(n: int) -> str:
     return f"{n:+,}"
@@ -114,9 +130,10 @@ def _pred_rows(preds: dict) -> str:
         reasons = "<br>".join("· " + r for r in p["reasons"])
         last = p.get("stats", {}).get("last", 0)
         last_c = "#e11" if last > 0 else ("#06c" if last < 0 else "#777")
+        last_icon = "🟢" if last > 0 else ("🔴" if last < 0 else "⚪")
         tr += (f"<tr><td><b>{k}</b></td>"
-               f"<td style='color:{last_c}'>{last:+,}</td>"
-               f"<td style='color:{color};font-weight:700'>{p['dir']}</td>"
+               f"<td style='color:{last_c}'>{last_icon} {last:+,}</td>"
+               f"<td style='color:{color};font-weight:700'>{ARROW[p['dir']]}</td>"
                f"<td>{p['scale']}</td><td>{p['est_range']}</td>"
                f"<td>{int(p['conf']*100)}%</td>"
                f"<td class='reason'>{reasons}</td></tr>")
@@ -192,7 +209,7 @@ def _trend_cell(x: dict) -> str:
 
 def _stock_row(x: dict, rank: bool = False) -> str:
     c = "#e11" if x["chg"] > 0 else ("#06c" if x["chg"] < 0 else "#777")
-    name = f"<b>{x['name']}</b>"
+    name = _link(x.get("code", ""), x["name"], bold=True)
     if rank and x.get("rank"):
         name += f" <span class='sub'>{x['rank']}위</span>"
     return (f"<tr><td style='text-align:left'>{name}</td>"
@@ -287,6 +304,7 @@ SORT_ASSETS = """
 <script>
 (function(){
   function val(cell){ return cell.getAttribute('data-v'); }
+  function init(){
   document.querySelectorAll('table.sortable').forEach(function(table){
     var ths = Array.prototype.slice.call(table.querySelectorAll('thead th'));
     ths.forEach(function(th, idx){
@@ -315,6 +333,13 @@ SORT_ASSETS = """
       });
     });
   });
+  }
+  // 이 스크립트는 표보다 앞에 놓이므로 DOM이 다 만들어진 뒤에 핸들러를 붙인다.
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
 })();
 </script>"""
 
@@ -351,7 +376,8 @@ def _dt_rows(items: list[dict]) -> str:
         out += (f"<tr>"
                 f"<td data-v='{i}'>{i}</td>"
                 f"<td data-v=\"{name}\" style='text-align:left'>"
-                f"<b>{name}</b> <span class='sub'>{code}</span></td>"
+                f"{_link(x['code'], x['name'], bold=True)} "
+                f"<span class='sub'>{_link(x['code'], x['code'])}</span></td>"
                 f"<td data-v='{x['market']}' class='sub'>{x['market']}</td>"
                 f"<td data-v='{x['close']:.0f}'>{x['close']:,.0f}</td>"
                 f"<td data-v='{x['chg']:.2f}' class='{cls}'>{x['chg']:+.2f}%</td>"
@@ -465,7 +491,8 @@ def _disclosure_block(d: dict) -> str:
     excluded = [x for x in (dis.get("pending_list") or []) if x.get("hard")]
     exc_html = ""
     if excluded:
-        lis = "".join(f"<li><b>{escape(x['name'])}</b> <span class='sub'>{escape(x['code'])}</span> — "
+        lis = "".join(f"<li>{_link(x['code'], x['name'], bold=True)} "
+                      f"<span class='sub'>{escape(x['code'])}</span> — "
                       f"<span style='color:#c0392b'>{escape(x['category'])}</span> "
                       f"<span class='sub'>{escape(x['title'][:70])}</span></li>" for x in excluded[:10])
         exc_html = f"""
@@ -480,7 +507,7 @@ def _disclosure_block(d: dict) -> str:
                                         "IR개최", "임원변경", "감사보고서")][:12]
     not_html = ""
     if notable:
-        lis = "".join(f"<li><b>{escape(x['name'])}</b> "
+        lis = "".join(f"<li>{_link(x['code'], x['name'], bold=True)} "
                       f"<span class='sub'>[{escape(x['category'])}]</span> "
                       f"{escape(x['title'][:70])}</li>" for x in notable)
         not_html = f"""
@@ -499,6 +526,68 @@ def _disclosure_block(d: dict) -> str:
     {exc_html}
     {eff_table}
     {not_html}
+"""
+
+
+def _review_block(d: dict) -> str:
+    """로그북 복기 — 실제로 내보낸 예측의 성적과 그에 따른 자기보정."""
+    rv = d.get("review") or {}
+    adj = d.get("adjust") or {}
+    notes = "".join(f"<li>{escape(n)}</li>" for n in adj.get("notes", []))
+
+    if not rv.get("ready"):
+        return f"""
+    <div class="reb">
+      <b>📔 예측 로그북</b> — 아직 정산된 거래일이 없습니다. 매일 내보낸 예측을
+      <code>data/predictions.csv</code> 에 쌓고, 그 거래일이 끝나면 실제 결과를 채웁니다.
+      {rv.get('every', 5)}거래일이 모이면 복기가 시작됩니다.<br>
+      <ul class="sub">{notes}</ul>
+    </div>"""
+
+    edge = rv.get("edge")
+    edge_cls = ("go" if (edge or 0) >= 0.10 else "wait" if (edge or 0) >= 0 else "stop")
+    gate_rows = "".join(
+        f"<tr><td>{escape(g['state'])}</td><td>{g['sessions']}일</td>"
+        f"<td><b>{g['pnl']:+.2f}%</b></td></tr>" for g in rv.get("by_gate", []))
+    flow_rows = "".join(
+        f"<tr><td>{escape(k)}</td><td>{v['n']}회</td><td><b>{v['acc']:.0f}%</b></td></tr>"
+        for k, v in (rv.get("flow_acc") or {}).items())
+
+    return f"""
+    <div class="gate {edge_cls}">
+      <b>📔 로그북 복기 — 실제로 내보낸 예측의 성적</b>
+      <span class="sub">정산 {rv['sessions']}거래일 ({rv.get('first', '')} ~ {rv.get('last', '')}) ·
+      {rv['picks']}건 · {rv.get('every', 5)}거래일마다 갱신
+      {'· 이번 실행에서 갱신됨' if rv.get('refreshed') else ''}</span><br>
+      매수 후보 일평균 <b>{rv['buy_pnl']:+.2f}%</b> ·
+      지양 후보 {rv['avoid_pnl']:+.2f}% ·
+      시장평균 {rv.get('market_pnl', float('nan')):+.2f}% ·
+      <b>초과 {edge:+.2f}%p</b> ·
+      +{d['target_pct']:.0f}% 도달률 {rv['buy_hit']:.0f}%
+      {f"· 최근 5일 {rv['last5']:+.2f}%" if rv.get('last5') is not None else ''}<br>
+      <div class="reason" style="margin-top:6px">
+        <b>자기보정</b>{' 적용' if adj.get('applied') else ' 없음'}
+        — 권장 종목수 ×{adj.get('confidence', 1.0)} ·
+        도달확률 하한 +{adj.get('hit_margin', 0.0)}%p ·
+        모드 {escape(str(adj.get('mode', 'normal')))}
+        <ul>{notes}</ul>
+      </div>
+    </div>
+    <div class="cols">
+      <div><b>게이트 판정별 실제 성적</b>
+        <table class="grid"><tr><th>게이트</th><th>거래일</th><th>매수 일평균</th></tr>
+        {gate_rows or "<tr><td colspan='3' class='sub'>집계 전</td></tr>"}</table>
+        <span class="sub">판정이 높을수록 성적이 좋아야 정상입니다. 역전되어 있으면 게이트를 의심하세요.</span>
+      </div>
+      <div><b>투자자 수급 예측 적중률</b>
+        <table class="grid"><tr><th>대상</th><th>판정 횟수</th><th>적중률</th></tr>
+        {flow_rows or "<tr><td colspan='3' class='sub'>집계 전</td></tr>"}</table>
+        <span class="sub">방향(매수/매도)만 채점하며 '중립' 예측은 제외합니다.</span>
+      </div>
+    </div>
+    <div class="sub">전진검증은 과거 6개월 시뮬레이션이고, 이 복기는 <b>실제로 발송한 예측</b>의 기록입니다.
+    생존편향·모델선택 편향이 섞이지 않아 더 정직한 수치이지만, 표본이 쌓이기 전에는 변동이 큽니다.
+    보정은 베팅 규모(권장 종목수)와 선별 기준(도달확률 하한)만 건드리고 패턴·공시 학습은 바꾸지 않습니다.</div>
 """
 
 
@@ -523,6 +612,8 @@ def _daytrade_block(A: dict) -> str:
       <span class="sub">{g['advice']}</span><br>
       <div class="reason" style="margin-top:6px">{gate_reasons}</div>
     </div>
+
+    {_review_block(d)}
 
     <div class="reb">
       <b>모델</b> {m['model']} / 패턴길이 {m['k']}일 — 유니버스 {d['universe']}종목 · 학습표본 {d['samples']:,}건 ({d['sessions']}영업일)<br>
@@ -620,6 +711,9 @@ def build_html(A: dict, today: str, gen_at: str | None = None) -> str:
  .gate.go{{background:#e9f9ee;border-color:#8bd9a6}} .gate.go2{{background:#f2fbf4;border-color:#bfe6cc}}
  .gate.wait{{background:#fff8e6;border-color:#f0e0a0}} .gate.stop{{background:#fdecec;border-color:#f3b6b6}}
  td.up{{color:#c0392b}} td.dn{{color:#1558b0}}
+ a.slink{{color:inherit;text-decoration:none;border-bottom:1px dotted #9aa3ad}}
+ a.slink:hover{{color:#2a7d53;border-bottom-color:#2a7d53;background:#eef6ff}}
+ ul a.slink{{border-bottom-style:dotted}}
 </style></head><body>
 <h1>📈 {gen_at} 한국증시 수급 브리핑</h1>
 <div class="tone">

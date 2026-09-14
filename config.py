@@ -126,3 +126,7 @@ RUN_DISCLOSURE = os.getenv("RUN_DISCLOSURE", "1") == "1"   # DART 전체공시 �
 DT_DISC_DAYS = int(os.getenv("DT_DISC_DAYS", "200"))       # 공시 학습 기간(달력일)
 RUN_STOCK_NEWS = os.getenv("RUN_STOCK_NEWS", "1") == "1"   # 종목별 호재/악재 뉴스 수집
 DT_NEWS_N = int(os.getenv("DT_NEWS_N", "10"))              # 뉴스 조회할 상·하위 종목수
+
+# --- 예측 로그북 · 복기(자기수정) ---
+RUN_REVIEW = os.getenv("RUN_REVIEW", "1") == "1"           # 예측 로그 적재 + 5일 복기
+REVIEW_MKT_DAYS = int(os.getenv("REVIEW_MKT_DAYS", "20"))  # 복기 비교용 시장평균 산출 기간(거래일)

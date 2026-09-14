@@ -37,7 +37,7 @@ import pandas as pd
 
 from config import (DT_TARGET_PCT, DT_COST_PCT, DT_MONTHS, DT_TOP_KOSPI,
                     DT_TOP_KOSDAQ, DT_LIST_N, RUN_DISCLOSURE, DT_DISC_DAYS,
-                    RUN_STOCK_NEWS, DT_NEWS_N)
+                    RUN_STOCK_NEWS, DT_NEWS_N, RUN_REVIEW, REVIEW_MKT_DAYS)
 
 # 등락률 → 기호 (5구간 / 거친 3구간)
 FINE_EDGES = [-3.0, -1.0, 1.0, 3.0]
@@ -411,6 +411,27 @@ def macro_gate(A: dict) -> dict:
             "max_positions": max_pos, "reasons": reasons}
 
 
+def apply_review(gate: dict, adjust: dict, log=print) -> dict:
+    """복기 보정을 게이트에 반영 — 베팅 규모만 조절하고 판정 문구는 유지한다."""
+    if not adjust.get("applied"):
+        return gate
+    out = dict(gate)
+    conf = float(adjust.get("confidence", 1.0))
+    before = int(out.get("max_positions", 0))
+    after = int(np.floor(before * conf)) if conf < 1 else min(
+        before + int(round((conf - 1) * before)), before + 2)
+    if adjust.get("mode") == "avoid_only":
+        after = 0
+        out["advice"] = ("실제 성적이 계속 뒤처져 매수 추천을 중단했습니다 — "
+                         "지양 목록만 참고하세요")
+    if after != before:
+        out["advice"] = (out.get("advice", "") +
+                         f" (복기 보정: 권장 {before}→{after}종목)")
+    out["max_positions"] = max(0, after)
+    out["review_adjusted"] = True
+    return out
+
+
 # ---------- 종목 리스트 ----------
 def _pattern_text(state: dict, k: int) -> str:
     rets = state["last_rets"][-k:]
@@ -455,7 +476,8 @@ def rank_stocks(fitted: dict, states: dict, meta: dict, best: dict,
                 n_list: int = DT_LIST_N,
                 today_cats: dict | None = None,
                 today_hard: dict | None = None,
-                evt_eff: dict | None = None) -> tuple[list[dict], list[dict]]:
+                evt_eff: dict | None = None,
+                hit_margin: float = 0.0) -> tuple[list[dict], list[dict]]:
     """최적 모델로 당일 후보를 점수화 → 매수 후보 / 지양 각 n_list."""
     k = best["k"]
     today_cats = today_cats or {}
@@ -496,7 +518,7 @@ def rank_stocks(fitted: dict, states: dict, meta: dict, best: dict,
     # 검증과 똑같은 선별 규칙 적용 (표본·도달확률·변동폭·위험공시)
     buyable = [r for r in rows
                if r["pat_n"] >= MIN_PAT_N
-               and r["hit_prob"] >= r["base_hit"]
+               and r["hit_prob"] >= r["base_hit"] + hit_margin   # 복기 보정분 가산
                and r["avg_range"] >= DT_TARGET_PCT
                and not r["hard"]]
     buyable.sort(key=lambda r: -r["ev"])
@@ -570,6 +592,23 @@ def build_daytrade(A: dict, now_kst: dt.datetime | None = None, log=print) -> di
         except Exception as e:
             log(f"  [경고] 공시 수집 실패(패턴만 사용): {e}")
 
+    # --- 로그북 복기: 실제로 내보낸 예측의 성적을 정산하고 보정값을 받는다 ---
+    rev_out = {"review": {"ready": False}, "adjust": {"confidence": 1.0,
+                                                      "hit_margin": 0.0,
+                                                      "mode": "normal",
+                                                      "applied": False, "notes": []}}
+    if RUN_REVIEW:
+        try:
+            from review import run_review
+            sessions = sorted(panel["date"].unique())
+            mkt = float(panel[panel["date"].isin(sessions[-REVIEW_MKT_DAYS:])]["pnl"].mean())
+            base_hit = float(panel["tp_hit"].mean() * 100)
+            rev_out = run_review(prices, sessions, market_pnl=mkt,
+                                 base_hit=base_hit, log=log)
+        except Exception as e:
+            log(f"  [경고] 복기 실패(보정 없이 진행): {e}")
+    adjust = rev_out["adjust"]
+
     best, table = validate(panel)
     if not best:
         raise RuntimeError("검증 구간 부족")
@@ -582,7 +621,8 @@ def build_daytrade(A: dict, now_kst: dt.datetime | None = None, log=print) -> di
     evt_eff = fit_event_effects(panel) if "cats" in panel.columns else {}
     buy, avoid = rank_stocks(fitted, states, meta, best,
                              today_cats=today_cats, today_hard=today_hard,
-                             evt_eff=evt_eff)
+                             evt_eff=evt_eff,
+                             hit_margin=float(adjust.get("hit_margin", 0.0)))
 
     # 종목별 호재/악재 뉴스 — 상·하위 후보에만 붙인다(전 종목 조회는 요청수가 과도)
     if RUN_STOCK_NEWS:
@@ -607,7 +647,19 @@ def build_daytrade(A: dict, now_kst: dt.datetime | None = None, log=print) -> di
         f"최상 {patterns['best'][0]['pattern']} {patterns['best'][0]['pnl']:+.2f}% / "
         f"최악 {patterns['worst'][0]['pattern']} {patterns['worst'][0]['pnl']:+.2f}%")
     gate = macro_gate(A)
-    log(f"  매크로 게이트: {gate['state']} (점수 {gate['score']})")
+    gate = apply_review(gate, adjust, log=log)
+    log(f"  매크로 게이트: {gate['state']} (점수 {gate['score']}"
+        f" · 권장 {gate['max_positions']}종목)")
+
+    # 이번 예측을 로그북에 남긴다 — 다음 실행에서 정산된다
+    if RUN_REVIEW:
+        try:
+            from review import log_run
+            flows = {mk: {w: {"dir": p["dir"]} for w, p in m["predictions"].items()}
+                     for mk, m in (A.get("markets") or {}).items() if m.get("predictions")}
+            log_run(asof, gate, best, buy, avoid, flows)
+        except Exception as e:
+            log(f"  [경고] 예측 로그 적재 실패: {e}")
 
     return {
         "asof": asof,
@@ -617,6 +669,8 @@ def build_daytrade(A: dict, now_kst: dt.datetime | None = None, log=print) -> di
         "samples": int(len(panel)),
         "sessions": int(panel["date"].nunique()),
         "gate": gate,
+        "review": rev_out["review"],
+        "adjust": adjust,
         "model": best,
         "model_table": table,
         "patterns": patterns,
