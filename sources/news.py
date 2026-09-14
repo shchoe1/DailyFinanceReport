@@ -183,11 +183,102 @@ def fetch_events(us_n: int = 3, kr_n: int = 3) -> dict:
     return {"US": us, "KR": kr, "asof": today.strftime("%Y-%m-%d")}
 
 
+# ---------- 호재/악재 판정 ----------
+# 공시는 카테고리 효과를 데이터로 학습하지만, 뉴스는 과거 헤드라인을 종목×날짜로 복원할
+# 방법이 없어 백테스트가 불가능하다. 그래서 뉴스는 '검증된 예측치'가 아니라 사람이 읽는
+# 참고 신호로만 쓴다(표시·경고용). 가중치를 키우지 않는 이유가 여기에 있다.
+POS_WORDS = {
+    "급등": 3, "상한가": 3, "사상최고": 3, "최고치": 2, "신기록": 2, "강세": 2, "반등": 2,
+    "호실적": 3, "깜짝실적": 3, "어닝서프라이즈": 3, "흑자전환": 3, "사상최대": 3,
+    "수주": 3, "계약체결": 2, "공급계약": 3, "납품": 2, "증설": 2, "신고가": 3,
+    "상향": 2, "매수의견": 2, "수혜": 2, "기대감": 1, "호조": 2, "훈풍": 2,
+    "승인": 2, "허가": 2, "특허": 2, "신약": 2, "기술이전": 3, "자사주": 2,
+    "무상증자": 2, "배당확대": 2, "주주환원": 2, "실적개선": 3, "순매수": 1,
+    "돌파": 2, "상승": 1, "올라": 1, "오름": 1, "회복": 1,
+}
+NEG_WORDS = {
+    "급락": 3, "하한가": 3, "폭락": 3, "약세": 2, "쇼크": 3, "어닝쇼크": 3,
+    "적자": 3, "적자전환": 3, "영업손실": 3, "실적부진": 3, "부진": 2,
+    "횡령": 3, "배임": 3, "압수수색": 3, "검찰": 2, "고발": 2, "제재": 2, "과징금": 2,
+    "상장폐지": 3, "거래정지": 3, "관리종목": 3, "감사의견": 2, "회생절차": 3, "부도": 3,
+    "유상증자": 2, "전환사채": 2, "블록딜": 3, "오버행": 2, "매도의견": 2,
+    "하향": 2, "리콜": 2, "소송": 2, "파업": 2, "화재": 2, "신저가": 3,
+    "철수": 2, "중단": 2, "해지": 2, "손상": 2, "공매도": 1, "순매도": 1, "우려": 1,
+    "하락": 1, "내려": 1, "후퇴": 2, "반납": 2, "충격": 2, "부담": 1, "경고": 2,
+}
+
+# 감성 단어가 '주가'가 아닌 다른 대상에 붙은 경우를 걸러내기 위한 마스킹.
+# 예: "코스피, 국제유가 급등에 하락 출발" → '급등'은 유가의 것이므로 점수에서 빼야 한다.
+# 해당 주체와 뒤따르는 서술을 절 단위로 지운 뒤 남은 문장만 채점한다.
+# 주체어 + 바로 뒤 토큰 1개만 지운다(넓게 지우면 주가 쪽 서술까지 날아간다).
+#   "코스피, 국제유가 급등에 하락 출발" → "코스피,  하락 출발"  → 악재로 바르게 채점
+OTHER_SUBJECT = re.compile(
+    r"(국제유가|유가|WTI|두바이유|금리|국채|채권|환율|원/?달러|달러인덱스|"
+    r"비트코인|코인|금값|유로|엔화|위안)(\s*\S+)?")
+
+
+def _mask_other_subjects(title: str) -> str:
+    return OTHER_SUBJECT.sub(" ", title or "")
+
+
+def score_headline(title: str) -> tuple[int, int]:
+    """(호재점수, 악재점수). 주가 이외 대상에 붙은 감성어는 제외."""
+    t = _mask_other_subjects(title or "")
+    p = sum(w for k, w in POS_WORDS.items() if k in t)
+    n = sum(w for k, w in NEG_WORDS.items() if k in t)
+    return p, n
+
+
+def headline_sentiment(items: list[dict]) -> dict:
+    """헤드라인 묶음의 호재/악재 집계. score = (호재-악재) 가중합 / 건수."""
+    pos = neg = 0
+    tagged = []
+    for x in items:
+        t = x.get("title_ko") or x.get("title") or ""
+        p, n = score_headline(t)
+        pos += p
+        neg += n
+        tagged.append({**x, "pos": p, "neg": n,
+                       "tone": "호재" if p > n else "악재" if n > p else "중립"})
+    total = max(1, len(items))
+    return {
+        "score": round((pos - neg) / total, 2),
+        "pos": pos, "neg": neg, "n": len(items),
+        "tone": ("호재" if pos - neg >= total else
+                 "악재" if neg - pos >= total else "중립"),
+        "items": tagged,
+    }
+
+
+def market_sentiment(n: int = 12) -> dict:
+    """한국 증시 헤드라인 기반 시장 분위기 — 매크로 게이트 입력용."""
+    q, hl, gl, ceid = NEWS_Q["KR"]
+    items = _gnews(q, hl, gl, ceid, n=n)
+    s = headline_sentiment(items)
+    s["top_pos"] = [x["title"] for x in s["items"] if x["tone"] == "호재"][:3]
+    s["top_neg"] = [x["title"] for x in s["items"] if x["tone"] == "악재"][:3]
+    return s
+
+
+def fetch_stock_news(name: str, n: int = 5, days: int = 3) -> dict:
+    """종목 단위 호재/악재 — 최근 헤드라인만 본다(오래된 뉴스는 당일 매매와 무관)."""
+    import urllib.parse
+    q = urllib.parse.quote(f'"{name}" 주가')
+    items = _gnews(q, "ko", "KR", "KR:ko", n=n * 2)
+    now = dt.datetime.now(KST)
+    recent = [x for x in items if _is_recent(x.get("pub", ""), now, days=days)][:n]
+    s = headline_sentiment(recent)
+    s["name"] = name
+    return s
+
+
 def fetch_news_and_events() -> dict:
+    kr = fetch_news("KR")
     return {
         "news_us": fetch_news("US"),
-        "news_kr": fetch_news("KR"),
+        "news_kr": kr,
         "events": fetch_events(),
+        "market_sentiment": market_sentiment(),
     }
 
 

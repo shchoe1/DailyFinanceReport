@@ -1,56 +1,69 @@
-"""한국 업종별 등락률 — 네이버 금융 (sise_group). 전일 어느 업종이 강했는지 파악용.
-파싱 실패 시 빈 리스트를 반환해 리포트가 계속 동작하도록 한다.
+"""한국 업종별 등락률 — 신 네이버 증권 JSON API. 전일 어느 업종이 강했는지 파악용.
+
+수집 경로: stock.naver.com/api/domestic/market/upjong/list
+과거에 쓰던 finance.naver.com/sise/sise_group.naver 는 SPA로 개편되어 HTML 표가 사라졌다.
+수집 실패 시 빈 리스트를 반환해 리포트가 계속 동작하도록 한다.
 """
 from __future__ import annotations
-import re
-from config import naver_session
+from config import stock_api_get
+
+PAGE_SIZE = 200      # 업종은 80개 안팎 — 한 번에 전부
+
+
+def _f(v, default: float = 0.0) -> float:
+    try:
+        return float(str(v).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _leaders(raw: str | None) -> list[str]:
+    """'1,356680,엑스게이트|1,411080,샌즈랩' → ['엑스게이트', '샌즈랩']."""
+    out = []
+    for part in (raw or "").split("|"):
+        bits = part.split(",")
+        if len(bits) >= 3 and bits[2].strip():
+            out.append(bits[2].strip())
+    return out
 
 
 def fetch_kr_sectors() -> list[dict]:
-    """[{'name': 업종명, 'chg_pct': 등락률}] 등락 순 정렬."""
-    s = naver_session()
-    url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
+    """[{'name', 'chg_pct', 'chg_3d', 'rise', 'fall', 'leaders'}] 등락 순 정렬."""
     try:
-        r = s.get(url, timeout=15)
-        r.encoding = "euc-kr"
+        data = stock_api_get("/domestic/market/upjong/list",
+                             {"startIdx": 0, "pageSize": PAGE_SIZE})
     except Exception:
         return []
-    html = r.text
-    rows = []
-    # 각 업종 행: <a href="/sise/sise_group_detail.naver?type=upjong&no=NN">업종명</a> ... 등락률%
-    for m in re.finditer(
-        r'sise_group_detail\.naver\?type=upjong&no=\d+"[^>]*>([^<]+)</a>.*?'
-        r'(<span[^>]*tah[^>]*>|<td[^>]*>)\s*([-+]?\d+\.\d+)%',
-        html, re.S):
-        name = m.group(1).strip()
-        try:
-            chg = float(m.group(3))
-        except ValueError:
+
+    rows, seen = [], set()
+    for x in data or []:
+        name = (x.get("name") or "").strip()
+        if not name or name in seen:
             continue
-        rows.append({"name": name, "chg_pct": chg})
-    # 폴백: 등락률 셀 위치가 바뀌었을 때 이름만이라도
-    if not rows:
-        for m in re.finditer(
-            r'sise_group_detail\.naver\?type=upjong&no=\d+"[^>]*>([^<]+)</a>', html):
-            rows.append({"name": m.group(1).strip(), "chg_pct": 0.0})
-    # 이름 중복 제거 + 비정상 등락률(파싱오류) 제거
-    seen, uniq = set(), []
-    for x in rows:
-        if x["name"] in seen:
+        chg = _f(x.get("changeRate"))
+        if abs(chg) > 30:          # 일간 업종 등락 ±30% 초과는 오류로 간주
             continue
-        if abs(x["chg_pct"]) > 15:  # 일간 업종 등락 ±15% 초과는 오파싱으로 간주
-            x["chg_pct"] = 0.0
-        seen.add(x["name"])
-        uniq.append(x)
-    uniq.sort(key=lambda x: x["chg_pct"], reverse=True)
-    return uniq
+        seen.add(name)
+        rows.append({
+            "name": name,
+            "chg_pct": chg,
+            "chg_3d": _f(x.get("recent3daysChangeRate")),
+            "rise": int(_f(x.get("riseCnt"))),
+            "fall": int(_f(x.get("fallCnt"))),
+            "leaders": _leaders(x.get("leadingItem")),
+            "asof": str(x.get("thistime") or "")[:8],
+        })
+    rows.sort(key=lambda r: r["chg_pct"], reverse=True)
+    return rows
 
 
 if __name__ == "__main__":
     secs = fetch_kr_sectors()
-    print(f"{len(secs)} sectors")
+    print(f"{len(secs)} sectors (기준 {secs[0]['asof'] if secs else '-'})")
     for x in secs[:8]:
-        print(f"  {x['chg_pct']:+.2f}%  {x['name']}")
+        print(f"  {x['chg_pct']:+6.2f}%  {x['name']:<16} 3일 {x['chg_3d']:+6.2f}% "
+              f"상승{x['rise']:>3}/하락{x['fall']:<3} {' · '.join(x['leaders'][:2])}")
     print("  ...")
     for x in secs[-5:]:
-        print(f"  {x['chg_pct']:+.2f}%  {x['name']}")
+        print(f"  {x['chg_pct']:+6.2f}%  {x['name']:<16} 3일 {x['chg_3d']:+6.2f}% "
+              f"상승{x['rise']:>3}/하락{x['fall']:<3} {' · '.join(x['leaders'][:2])}")
